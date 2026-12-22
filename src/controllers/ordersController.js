@@ -231,6 +231,64 @@ export async function createOrder(req, res, next) {
 }
 
 /**
+ * Shape a raw `orders` row (with `order_items`) into the structure the clients use
+ */
+function formatOrderRecord(o) {
+  const storedItems = o.delivery_address?.orderedItems || [];
+  const lineItems = (o.order_items || []).map(li => {
+    const matched = storedItems.find(si => (si.id === li.product_id || (si.name || si.title) === li.product_title || (si.designCode && li.product_title?.includes(si.designCode))));
+    return {
+      id: li.id,
+      productId: li.product_id,
+      title: li.product_title,
+      name: li.product_title,
+      color: li.color,
+      size: li.size,
+      priceLKR: li.unit_price_lkr,
+      originalPriceLKR: li.original_price_lkr,
+      quantity: li.quantity,
+      sku: matched?.sku || null,
+      image: li.product_image_url || matched?.image || '/images/hero_tshirt.webp',
+      isBespokeCustom: matched?.isBespokeCustom || Boolean(matched?.designCode) || (li.product_title || '').toLowerCase().includes('custom') || (li.product_title || '').toLowerCase().includes('bespoke'),
+      designCode: matched?.designCode || (li.product_title?.match(/BL-[A-Z0-9]{4,6}/)?.[0]) || null,
+      fabric: matched?.fabric || matched?.fabricName || null,
+      cut: matched?.cut || matched?.cutName || null,
+      customPlacements: matched?.customPlacements || [],
+      customNotes: matched?.customNotes || matched?.notes || null,
+      artworks: matched?.artworks || {}
+    };
+  });
+
+  const trackingNumber = o.tracking_number || o.delivery_address?.trackingNumber || (o.courier_notes?.match(/(?:Citypak|Tracking|Citypak Tracking)[\s:]*([A-Za-z0-9\-]+)/i)?.[1]) || o.courier_notes || null;
+  const subtotalLKR = parseFloat(o.subtotal_lkr || 0);
+  const deliveryFeeLKR = parseFloat(o.delivery_address?.deliveryFeeLKR || 0);
+  const savingsLKR = parseFloat(o.savings_lkr ?? o.delivery_address?.savingsLKR ?? o.discount_lkr ?? 0);
+  const voucherDiscountLKR = parseFloat(o.voucher_discount_lkr ?? o.delivery_address?.voucherDiscountLKR ?? o.delivery_address?.voucher_discount_lkr ?? 0);
+  const voucherCode = o.voucher_code || o.delivery_address?.voucherCode || o.delivery_address?.voucher_code || o.delivery_address?.appliedVoucher?.code || null;
+  const grandTotalLKR = parseFloat(o.grand_total_lkr || (subtotalLKR + deliveryFeeLKR - savingsLKR - voucherDiscountLKR) || 0);
+
+  return {
+    ...o,
+    orderId: o.order_code,
+    createdAt: o.created_at || o.createdAt,
+    created_at: o.created_at || o.createdAt,
+    orderTime: o.delivery_address?.orderTime || (o.created_at ? new Date(o.created_at).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true }) : ''),
+    customerSecondaryPhone: o.delivery_address?.secondaryPhone || o.customer_secondary_phone || null,
+    subtotalLKR,
+    deliveryFeeLKR,
+    savingsLKR,
+    voucherCode,
+    voucherDiscountLKR,
+    appliedVoucher: o.delivery_address?.appliedVoucher || null,
+    grandTotalLKR,
+    totalLKR: grandTotalLKR,
+    trackingNumber,
+    tracking_number: trackingNumber,
+    items: lineItems.length > 0 ? lineItems : storedItems
+  };
+}
+
+/**
  * Get all orders (with item lines & slips)
  */
 export async function getOrders(req, res, next) {
@@ -257,63 +315,85 @@ export async function getOrders(req, res, next) {
     const { data: orders, error } = await query;
     if (error) throw error;
 
-    const formattedOrders = (orders || []).map(o => {
-      const storedItems = o.delivery_address?.orderedItems || [];
-      const lineItems = (o.order_items || []).map(li => {
-        const matched = storedItems.find(si => (si.id === li.product_id || (si.name || si.title) === li.product_title || (si.designCode && li.product_title?.includes(si.designCode))));
-        return {
-          id: li.id,
-          productId: li.product_id,
-          title: li.product_title,
-          name: li.product_title,
-          color: li.color,
-          size: li.size,
-          priceLKR: li.unit_price_lkr,
-          originalPriceLKR: li.original_price_lkr,
-          quantity: li.quantity,
-          image: li.product_image_url || matched?.image || '/images/hero_tshirt.webp',
-          isBespokeCustom: matched?.isBespokeCustom || Boolean(matched?.designCode) || (li.product_title || '').toLowerCase().includes('custom') || (li.product_title || '').toLowerCase().includes('bespoke'),
-          designCode: matched?.designCode || (li.product_title?.match(/BL-[A-Z0-9]{4,6}/)?.[0]) || null,
-          fabric: matched?.fabric || matched?.fabricName || null,
-          cut: matched?.cut || matched?.cutName || null,
-          customPlacements: matched?.customPlacements || [],
-          customNotes: matched?.customNotes || matched?.notes || null,
-          artworks: matched?.artworks || {}
-        };
-      });
-
-      const trackingNumber = o.tracking_number || o.delivery_address?.trackingNumber || (o.courier_notes?.match(/(?:Citypak|Tracking|Citypak Tracking)[\s:]*([A-Za-z0-9\-]+)/i)?.[1]) || o.courier_notes || null;
-      const subtotalLKR = parseFloat(o.subtotal_lkr || 0);
-      const deliveryFeeLKR = parseFloat(o.delivery_address?.deliveryFeeLKR || 0);
-      const savingsLKR = parseFloat(o.savings_lkr ?? o.delivery_address?.savingsLKR ?? o.discount_lkr ?? 0);
-      const voucherDiscountLKR = parseFloat(o.voucher_discount_lkr ?? o.delivery_address?.voucherDiscountLKR ?? o.delivery_address?.voucher_discount_lkr ?? 0);
-      const voucherCode = o.voucher_code || o.delivery_address?.voucherCode || o.delivery_address?.voucher_code || o.delivery_address?.appliedVoucher?.code || null;
-      const grandTotalLKR = parseFloat(o.grand_total_lkr || (subtotalLKR + deliveryFeeLKR - savingsLKR - voucherDiscountLKR) || 0);
-
-      return {
-        ...o,
-        orderId: o.order_code,
-        createdAt: o.created_at || o.createdAt,
-        created_at: o.created_at || o.createdAt,
-        orderTime: o.delivery_address?.orderTime || (o.created_at ? new Date(o.created_at).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true }) : ''),
-        customerSecondaryPhone: o.delivery_address?.secondaryPhone || o.customer_secondary_phone || null,
-        subtotalLKR,
-        deliveryFeeLKR,
-        savingsLKR,
-        voucherCode,
-        voucherDiscountLKR,
-        appliedVoucher: o.delivery_address?.appliedVoucher || null,
-        grandTotalLKR,
-        totalLKR: grandTotalLKR,
-        trackingNumber,
-        tracking_number: trackingNumber,
-        items: lineItems.length > 0 ? lineItems : storedItems
-      };
-    });
+    const formattedOrders = (orders || []).map(formatOrderRecord);
 
     res.status(200).json({
       success: true,
       data: formattedOrders
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+const TRACK_CODE_PATTERN = /^[A-Za-z0-9-]{3,40}$/;
+
+/**
+ * Public: look up one order by its order ID (invoice number).
+ * Returns the status and order details. Only an explicit list of fields is sent;
+ * the street address is withheld.
+ */
+export async function trackOrder(req, res, next) {
+  try {
+    const code = String(req.params.orderCode || '').trim();
+    if (!TRACK_CODE_PATTERN.test(code)) {
+      return res.status(400).json({ success: false, message: 'Enter a valid order ID, for example ELV-12345.' });
+    }
+
+    if (!isSupabaseReady) {
+      return res.status(503).json({ success: false, message: 'Order lookup is unavailable right now.' });
+    }
+
+    const { data: order, error } = await supabase
+      .from('orders')
+      .select('*, order_items(*)')
+      .ilike('order_code', code)
+      .maybeSingle();
+
+    if (error) throw error;
+    if (!order) {
+      return res.status(404).json({ success: false, message: 'We could not find an order with that ID.' });
+    }
+
+    const o = formatOrderRecord(order);
+    const address = order.delivery_address || {};
+
+    res.status(200).json({
+      success: true,
+      data: {
+        orderId: o.orderId,
+        status: o.status,
+        createdAt: o.createdAt,
+        orderTime: o.orderTime,
+        paymentMethod: order.payment_method || null,
+        specificPaymentMethod: address.specificPaymentMethod || null,
+        paymentType: address.paymentType || null,
+        trackingNumber: o.trackingNumber,
+        customerName: order.customer_name || address.recipientName || null,
+        customerPhone: order.customer_phone || null,
+        customerSecondaryPhone: o.customerSecondaryPhone || null,
+        customerEmail: order.customer_email || null,
+        deliveryCity: address.city || null,
+        deliveryCountry: address.country || 'Sri Lanka',
+        items: (o.items || []).map(i => ({
+          name: i.name || i.title || null,
+          color: i.color || null,
+          size: i.size || i.selectedSize || null,
+          quantity: i.quantity || i.qty || 1,
+          priceLKR: i.priceLKR || i.price || 0,
+          originalPriceLKR: i.originalPriceLKR || null,
+          sku: i.sku || null,
+          image: i.image || null,
+          designCode: i.designCode || null,
+          isBespokeCustom: Boolean(i.isBespokeCustom)
+        })),
+        subtotalLKR: o.subtotalLKR,
+        deliveryFeeLKR: o.deliveryFeeLKR,
+        savingsLKR: o.savingsLKR,
+        voucherCode: o.voucherCode,
+        voucherDiscountLKR: o.voucherDiscountLKR,
+        grandTotalLKR: o.grandTotalLKR
+      }
     });
   } catch (err) {
     next(err);
