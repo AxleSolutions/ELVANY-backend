@@ -218,32 +218,14 @@ export async function handleKokoNotify(req, res) {
 
     if (isSuccess && isSupabaseReady && supabase) {
       try {
-        const { data: existingOrder } = await supabase
+        // Orders are keyed by order_code; only columns that exist on the orders table may be updated
+        const { error: updateErr } = await supabase
           .from('orders')
-          .select('*')
-          .eq('order_id', orderId)
-          .maybeSingle();
+          .update({ status: 'Payment Verified — Processing Dispatch' })
+          .eq('order_code', String(orderId));
 
-        const updatePayload = {
-          payment_status: 'Paid',
-          order_status: 'Processing',
-          payment_method: 'koko',
-          koko_trn_id: trnId,
-          koko_status: status,
-          updated_at: new Date().toISOString()
-        };
-
-        if (existingOrder) {
-          await supabase
-            .from('orders')
-            .update(updatePayload)
-            .eq('order_id', orderId);
-        } else {
-          // If orders table uses id or custom column
-          await supabase
-            .from('orders')
-            .update(updatePayload)
-            .eq('id', orderId);
+        if (updateErr) {
+          console.warn(`[Koko Webhook] Supabase update notice for #${orderId}:`, updateErr.message);
         }
         console.log(`[Koko Webhook] Successfully marked order #${orderId} as Paid in Supabase.`);
       } catch (dbErr) {
