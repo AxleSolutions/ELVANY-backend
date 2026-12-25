@@ -39,9 +39,11 @@ export async function createOrder(req, res, next) {
     const isCard = (paymentMethod || '').toLowerCase().includes('card') || (paymentMethod || '').toLowerCase().includes('payhere');
     const isQr = (paymentMethod || '').toLowerCase().includes('qr') || (paymentMethod || '').toLowerCase().includes('lanka');
     const isCod = (paymentMethod || '').toLowerCase().includes('cod') || (paymentMethod || '').toLowerCase().includes('cash');
-    const isBankTransfer = (paymentMethod || '').toLowerCase().includes('bank') || (!isCard && !isQr && !isCod);
+    const isKoko = (paymentMethod || '').toLowerCase().includes('koko');
+    const isBankTransfer = (paymentMethod || '').toLowerCase().includes('bank') || (!isCard && !isQr && !isCod && !isKoko);
 
-    const initialStatus = isCard
+    // Koko orders are only submitted after the gateway confirms payment
+    const initialStatus = isCard || isKoko
       ? 'Payment Verified — Processing Dispatch'
       : isCod
       ? 'Payment Verified — Processing Dispatch'
@@ -55,9 +57,11 @@ export async function createOrder(req, res, next) {
 
     const userId = req.user?.id || null;
 
-    const detectedPaymentType = isCard ? 'card' : isQr ? 'lanka_qr' : isCod ? 'cod' : 'bank_transfer';
+    const detectedPaymentType = isCard ? 'card' : isKoko ? 'koko' : isQr ? 'lanka_qr' : isCod ? 'cod' : 'bank_transfer';
     const detectedSpecificMethod = isCard 
       ? 'PayHere Secure Online Card Payment' 
+      : isKoko
+      ? 'Koko Buy Now Pay Later'
       : isQr 
       ? 'LankaQR Instant Transfer' 
       : isCod 
@@ -94,16 +98,14 @@ export async function createOrder(req, res, next) {
 
     if (isSupabaseReady) {
       // 1. Insert Order Master Record (PostgreSQL enum accepts 'bank_transfer', 'cod', 'card')
-      const { data: order, error: orderErr } = await supabase
-        .from('orders')
-        .insert({
+      const buildOrderRow = (paymentMethodValue) => ({
           order_code: orderId,
           user_id: userId,
           customer_name: customerName,
           customer_email: customerEmail,
           customer_phone: customerPhone || '',
           delivery_address: structuredAddress,
-          payment_method: isCard ? 'card' : isCod ? 'cod' : 'bank_transfer',
+          payment_method: paymentMethodValue,
           status: initialStatus,
 
           subtotal_lkr: subtotal,
@@ -114,9 +116,36 @@ export async function createOrder(req, res, next) {
           payment_slip_public_id: paymentSlipPublicId || null,
           payment_slip_name: paymentSlipName || null,
           slip_uploaded_at: paymentSlipUrl ? new Date().toISOString() : null
-        })
-        .select()
-        .single();
+      });
+
+      const insertOrderRow = (paymentMethodValue) =>
+        supabase.from('orders').insert(buildOrderRow(paymentMethodValue)).select().single();
+
+      const preferredMethod = isCard ? 'card' : isKoko ? 'koko' : isQr ? 'qr' : isCod ? 'cod' : 'bank_transfer';
+      let { data: order, error: orderErr } = await insertOrderRow(preferredMethod);
+
+      // The column may only accept the older values; the full method name is kept in delivery_address
+      if (orderErr && !['card', 'cod', 'bank_transfer'].includes(preferredMethod)) {
+        console.warn(`payment_method "${preferredMethod}" rejected, retrying as bank_transfer:`, orderErr.message);
+        ({ data: order, error: orderErr } = await insertOrderRow('bank_transfer'));
+      }
+
+      // The same order submitted twice (double click, page reload, retry): return the saved order, don't fail or re-deduct stock
+      if (orderErr?.code === '23505') {
+        const { data: existingOrder } = await supabase
+          .from('orders')
+          .select('*')
+          .eq('order_code', orderId)
+          .maybeSingle();
+        if (existingOrder) {
+          console.warn(`[Order #${orderId}] Already saved, ignoring duplicate submission.`);
+          return res.status(200).json({
+            success: true,
+            message: `Order #${orderId} was already saved.`,
+            data: existingOrder
+          });
+        }
+      }
 
       if (orderErr) throw orderErr;
 
