@@ -2,6 +2,7 @@ import express from 'express';
 import {
   getPayHerePaymentParams,
   handlePayHereNotify,
+  getPayHereStatus,
   confirmCardOrder,
   getPaymentConfig
 } from '../controllers/paymentController.js';
@@ -19,6 +20,9 @@ router.post('/payhere-params', getPayHerePaymentParams);
 
 // Server-to-server webhook callback from PayHere
 router.post('/payhere-notify', handlePayHereNotify);
+
+// Browser polls this to learn the status PayHere reported to the notify URL
+router.get('/payhere-status/:orderId', getPayHereStatus);
 
 // Client confirmation after onCompleted
 router.post('/confirm-card-order', confirmCardOrder);
