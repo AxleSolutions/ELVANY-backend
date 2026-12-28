@@ -187,6 +187,52 @@ export async function getPayHerePaymentParams(req, res) {
 }
 
 /**
+ * Latest PayHere notification per order, kept in memory so the browser can ask
+ * "did this payment succeed?" (the notify call itself only reaches the server).
+ * Entries expire after 6 hours.
+ */
+const PAYMENT_RESULT_TTL_MS = 6 * 60 * 60 * 1000;
+const paymentResults = new Map();
+
+function classifyPayHereStatus(statusCode) {
+  const code = String(statusCode);
+  if (code === '2') return 'success';
+  if (code === '0') return 'pending';
+  return 'failed'; // -1 canceled, -2 failed, -3 chargedback
+}
+
+function recordPaymentResult(orderId, statusCode, statusMessage) {
+  const now = Date.now();
+  for (const [key, value] of paymentResults) {
+    if (now - value.receivedAt > PAYMENT_RESULT_TTL_MS) paymentResults.delete(key);
+  }
+  paymentResults.set(String(orderId), {
+    statusCode: String(statusCode),
+    state: classifyPayHereStatus(statusCode),
+    message: statusMessage || null,
+    receivedAt: now
+  });
+}
+
+/**
+ * API: Payment status for the browser to poll
+ * GET /api/payment/payhere-status/:orderId
+ * state: "success" (2) | "pending" (0) | "failed" (-1, -2, -3) | "unknown" (no notification yet)
+ */
+export function getPayHereStatus(req, res) {
+  const result = paymentResults.get(String(req.params.orderId));
+  if (!result) {
+    return res.status(200).json({ success: true, state: 'unknown', statusCode: null });
+  }
+  res.status(200).json({
+    success: true,
+    state: result.state,
+    statusCode: Number(result.statusCode),
+    message: result.message
+  });
+}
+
+/**
  * API: PayHere Server-to-Server Webhook / IPN Handler
  * POST /api/payment/payhere-notify
  */
@@ -210,14 +256,16 @@ export async function handlePayHereNotify(req, res) {
     console.log(`\n💳 [PayHere Webhook] Notification received for Order ${order_id}: status_code=${status_code} (${status_message || 'N/A'})`);
 
     // 1. Verify cryptographic signature from PayHere
+    const merchantId = process.env.PAYHERE_MERCHANT_ID || DEFAULT_MERCHANT_ID;
+    const merchantSecret = process.env.PAYHERE_MERCHANT_SECRET || DEFAULT_MERCHANT_SECRET;
     const isValidSignature = verifyPayHereSignature(
-      merchant_id || MERCHANT_ID,
+      merchant_id || merchantId,
       order_id,
       payhere_amount,
       payhere_currency,
       status_code,
       md5sig,
-      MERCHANT_SECRET
+      merchantSecret
     );
 
     if (!isValidSignature) {
@@ -226,6 +274,7 @@ export async function handlePayHereNotify(req, res) {
     }
 
     console.log(`✅ [PayHere Webhook] Signature verified successfully for Order ${order_id}.`);
+    recordPaymentResult(order_id, status_code, status_message);
 
     // Status code: 2 = Success, 0 = Pending, -1 = Canceled, -2 = Failed, -3 = Chargedback
     const isSuccess = String(status_code) === '2';
@@ -280,6 +329,15 @@ export async function confirmCardOrder(req, res) {
     }
 
     console.log(`💳 [Client Card Completion] Confirming order ${orderId} upon successful PayHere modal callback.`);
+
+    // Only the signed server notification proves payment; the browser's claim alone is not enough
+    const recorded = paymentResults.get(String(orderId));
+    if (!recorded || recorded.state !== 'success') {
+      return res.status(402).json({
+        success: false,
+        message: 'Payment has not been confirmed by PayHere for this order.'
+      });
+    }
 
     if (isSupabaseReady) {
       const { data, error } = await supabase
