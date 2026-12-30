@@ -3,6 +3,7 @@ import { fileURLToPath } from 'url';
 import crypto from 'crypto';
 import dotenv from 'dotenv';
 import { supabase, isSupabaseReady } from '../config/supabase.js';
+import { priceOrder, OrderPricingError } from '../services/orderPricing.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -113,17 +114,39 @@ export async function getPayHerePaymentParams(req, res) {
       items
     } = req.body;
 
-    if (!orderId || !amount) {
+    if (!orderId || !Array.isArray(items) || items.length === 0) {
       return res.status(400).json({
         success: false,
-        message: 'Order ID and payment amount are required to generate payment parameters.'
+        message: 'Order ID and cart items are required to generate payment parameters.'
       });
+    }
+
+    // SECURITY: the amount we sign for PayHere is recomputed from the database.
+    // The `amount` sent by the browser is ignored (it could be edited in localStorage/devtools).
+    let payableAmount = amount;
+    if (isSupabaseReady) {
+      try {
+        const priced = await priceOrder({
+          items,
+          voucherCode: req.body.voucherCode || null,
+          customerEmail
+        });
+        payableAmount = priced.grandTotal;
+      } catch (pricingErr) {
+        if (pricingErr instanceof OrderPricingError) {
+          return res.status(pricingErr.status).json({ success: false, message: pricingErr.message });
+        }
+        throw pricingErr;
+      }
+    }
+    if (!payableAmount) {
+      return res.status(400).json({ success: false, message: 'Payment amount could not be determined.' });
     }
 
     const { hash, formattedAmount } = generatePayHereHash(
       merchantId,
       orderId,
-      amount,
+      payableAmount,
       currency,
       merchantSecret
     );
