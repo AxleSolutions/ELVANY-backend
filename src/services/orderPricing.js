@@ -1,4 +1,5 @@
 import { supabase } from '../config/supabase.js';
+import { getStoreConfig } from './settingsService.js';
 
 /**
  * Server-side order pricing.
@@ -8,8 +9,7 @@ import { supabase } from '../config/supabase.js';
  * voucher amount, delivery fee and total is recomputed here from the database.
  */
 
-export const STANDARD_DELIVERY_FEE_LKR = 390;
-export const FREE_DELIVERY_THRESHOLD_LKR = 8500;
+// Delivery fee and free-delivery threshold live in the store_config table (admin: Store Configuration).
 const MAX_QTY_PER_LINE = 50;
 const MAX_KOKO_SURCHARGE_RATE = 0.1;
 
@@ -188,7 +188,8 @@ export async function priceOrder({ items, voucherCode, customerEmail, isKoko = f
       : Math.min(eligible, Math.round(voucher.value));
   }
 
-  const deliveryFee = subtotal > 0 && subtotal < FREE_DELIVERY_THRESHOLD_LKR ? STANDARD_DELIVERY_FEE_LKR : 0;
+  const { standardDeliveryFeeLKR, freeDeliveryThresholdLKR } = await getStoreConfig();
+  const deliveryFee = subtotal > 0 && subtotal < freeDeliveryThresholdLKR ? standardDeliveryFeeLKR : 0;
   const base = Math.max(0, subtotal - voucherDiscount) + deliveryFee;
 
   const kokoSurcharge = isKoko
