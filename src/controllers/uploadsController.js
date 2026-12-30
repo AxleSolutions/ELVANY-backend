@@ -211,4 +211,45 @@ export async function uploadPopupAdImage(req, res, next) {
   }
 }
 
+/**
+ * DELETE /api/uploads/ad-image
+ * Body: { public_id } - deletes a popup advertisement image from Cloudinary.
+ * Only images in the elvany/popup_ads folder can be deleted.
+ */
+export async function deletePopupAdImage(req, res, next) {
+  try {
+    const publicId = typeof req.body?.public_id === 'string' ? req.body.public_id.trim() : '';
 
+    if (!publicId.startsWith('elvany/popup_ads/') || publicId.includes('..')) {
+      return res.status(400).json({
+        success: false,
+        message: 'Only popup advertisement images in elvany/popup_ads can be deleted.'
+      });
+    }
+
+    if (!isCloudinaryReady) {
+      return res.status(503).json({
+        success: false,
+        message: 'Cloudinary is not configured on the server, so the image cannot be deleted.'
+      });
+    }
+
+    const result = await cloudinary.uploader.destroy(publicId, { resource_type: 'image', invalidate: true });
+
+    // 'not found' means it is already gone, which is the outcome we want
+    if (result.result !== 'ok' && result.result !== 'not found') {
+      return res.status(502).json({
+        success: false,
+        message: `Cloudinary could not delete the image (${result.result}).`
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: 'Advertisement image deleted from Cloudinary.',
+      data: { public_id: publicId, result: result.result }
+    });
+  } catch (err) {
+    next(err);
+  }
+}

@@ -1,6 +1,6 @@
 import express from 'express';
 import { upload } from '../middlewares/uploadMiddleware.js';
-import { uploadSlip, uploadProductImage, uploadPopupAdImage } from '../controllers/uploadsController.js';
+import { uploadSlip, uploadProductImage, uploadPopupAdImage, deletePopupAdImage } from '../controllers/uploadsController.js';
 
 const router = express.Router();
 
@@ -13,6 +13,9 @@ router.post('/product-image', upload.single('image'), uploadProductImage);
 
 // POST /api/uploads/ad-image (Uploads entrance popup ad image to Cloudinary)
 router.post('/ad-image', upload.single('image'), uploadPopupAdImage);
+
+// DELETE /api/uploads/ad-image (Deletes a popup ad image from Cloudinary by public_id)
+router.delete('/ad-image', deletePopupAdImage);
 
 export default router;
 
