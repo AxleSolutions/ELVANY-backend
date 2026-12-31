@@ -7,30 +7,89 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const DATA_FILE = path.join(__dirname, '../../data/popup_ad.json');
 
-const DEFAULT_POPUP_AD = {
-  enabled: true,
-  imageUrl: 'https://res.cloudinary.com/loy2zjsr/image/upload/v1788461849/elvany/popup_ads/dvoltmpm0p1dcpri5unn.webp',
-  targetUrl: '/collection',
-  altText: 'ELVANY Haute Couture Capsule Release',
+// Dedicated tables (see create_popup_ads.sql):
+//   popup_ads          one row per popup; a unique index allows only one is_active row
+//   popup_ad_settings  single row (id = 1) with the shared display frequency
+const ADS_TABLE = 'popup_ads';
+const SETTINGS_TABLE = 'popup_ad_settings';
+
+const DEFAULT_TARGET = '/collection';
+const DEFAULT_ALT = 'ELVANY Seasonal Advertisement';
+
+const EMPTY_POPUP_AD = {
+  enabled: false,
+  imageUrl: '',
+  targetUrl: DEFAULT_TARGET,
+  altText: DEFAULT_ALT,
   showOncePerSession: true,
-  updatedAt: new Date().toISOString()
+  popups: [],
+  activePopupId: null
 };
+
+// Cloudinary public_id for an image in the popup folder, parsed from its delivery URL
+function getCloudinaryPublicId(url) {
+  const match = /res\.cloudinary\.com\/[^/]+\/image\/upload\/(?:v\d+\/)?(elvany\/popup_ads\/[^?#]+?)(?:\.[a-z0-9]+)?(?:[?#]|$)/i.exec(url || '');
+  return match ? match[1] : null;
+}
+
+function sanitizePopups(list) {
+  if (!Array.isArray(list)) return undefined;
+  return list
+    .filter((p) => p && typeof p.id === 'string' && p.id && typeof p.imageUrl === 'string' && p.imageUrl)
+    .map((p) => ({
+      id: p.id,
+      imageUrl: p.imageUrl,
+      targetUrl: p.targetUrl || DEFAULT_TARGET,
+      altText: p.altText || DEFAULT_ALT,
+      publicId: typeof p.publicId === 'string' && p.publicId ? p.publicId : getCloudinaryPublicId(p.imageUrl),
+      createdAt: p.createdAt || new Date().toISOString()
+    }));
+}
+
+const rowFromPopup = (p, isActive) => ({
+  id: p.id,
+  image_url: p.imageUrl,
+  target_url: p.targetUrl,
+  alt_text: p.altText,
+  cloudinary_public_id: p.publicId,
+  is_active: isActive,
+  created_at: p.createdAt,
+  updated_at: new Date().toISOString()
+});
+
+const popupFromRow = (row) => ({
+  id: row.id,
+  imageUrl: row.image_url,
+  targetUrl: row.target_url || DEFAULT_TARGET,
+  altText: row.alt_text || DEFAULT_ALT,
+  publicId: row.cloudinary_public_id || getCloudinaryPublicId(row.image_url),
+  createdAt: row.created_at
+});
+
+// The storefront reads the top-level fields, which always mirror the active popup
+function buildResponse(popups, activePopupId, showOncePerSession) {
+  const active = popups.find((p) => p.id === activePopupId) || null;
+  return {
+    enabled: Boolean(active),
+    imageUrl: active?.imageUrl || '',
+    targetUrl: active?.targetUrl || DEFAULT_TARGET,
+    altText: active?.altText || DEFAULT_ALT,
+    showOncePerSession,
+    popups,
+    activePopupId: active ? active.id : null,
+    updatedAt: new Date().toISOString()
+  };
+}
 
 function readLocalPopupAd() {
   try {
     if (fs.existsSync(DATA_FILE)) {
-      const raw = fs.readFileSync(DATA_FILE, 'utf8');
-      const parsed = JSON.parse(raw);
-      // Discard any legacy local image path
-      if (parsed.imageUrl && parsed.imageUrl.startsWith('/images/')) {
-        parsed.imageUrl = DEFAULT_POPUP_AD.imageUrl;
-      }
-      return parsed;
+      return { ...EMPTY_POPUP_AD, ...JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')) };
     }
   } catch (err) {
     console.log('Local popup ad read note:', err);
   }
-  return DEFAULT_POPUP_AD;
+  return { ...EMPTY_POPUP_AD };
 }
 
 function writeLocalPopupAd(data) {
@@ -45,51 +104,71 @@ function writeLocalPopupAd(data) {
   }
 }
 
+// Makes the popup_ads table match the library exactly (adds, updates, deletes removed popups)
+async function syncLibrary(library, activeId) {
+  const { data: existing, error: readErr } = await supabase.from(ADS_TABLE).select('id');
+  if (readErr) throw readErr;
+
+  // 1. Save every inactive popup first: this also switches off the previously active one
+  const inactive = library.filter((p) => p.id !== activeId).map((p) => rowFromPopup(p, false));
+  if (inactive.length > 0) {
+    const { error } = await supabase.from(ADS_TABLE).upsert(inactive, { onConflict: 'id' });
+    if (error) throw error;
+  }
+
+  // 2. Delete popups that were removed in the admin page
+  const keepIds = new Set(library.map((p) => p.id));
+  const staleIds = (existing || []).map((r) => r.id).filter((id) => !keepIds.has(id));
+  if (staleIds.length > 0) {
+    const { error } = await supabase.from(ADS_TABLE).delete().in('id', staleIds);
+    if (error) throw error;
+  }
+
+  // 3. Switch on the active popup (the unique index guarantees there is never more than one)
+  const active = library.find((p) => p.id === activeId);
+  if (active) {
+    const { error } = await supabase.from(ADS_TABLE).upsert(rowFromPopup(active, true), { onConflict: 'id' });
+    if (error) throw error;
+  }
+}
+
+async function saveShowOncePerSession(value) {
+  const { error } = await supabase
+    .from(SETTINGS_TABLE)
+    .upsert({ id: 1, show_once_per_session: value, updated_at: new Date().toISOString() }, { onConflict: 'id' });
+  if (error) throw error;
+}
+
 /**
  * GET /api/popup-ad
  */
 export async function getPopupAd(req, res, next) {
   try {
-    // 1. Try Supabase promotions table with code 'POPUP_AD_CAMPAIGN'
     if (isSupabaseReady && supabase) {
       try {
-        const { data, error } = await supabase
-          .from('promotions')
-          .select('*')
-          .eq('code', 'POPUP_AD_CAMPAIGN')
-          .maybeSingle();
+        const [adsRes, settingsRes] = await Promise.all([
+          supabase.from(ADS_TABLE).select('*').order('created_at', { ascending: false }),
+          supabase.from(SETTINGS_TABLE).select('*').eq('id', 1).maybeSingle()
+        ]);
+        if (adsRes.error) throw adsRes.error;
 
-        if (!error && data) {
-          const targetUrl = Array.isArray(data.applied_product_ids) && data.applied_product_ids.length > 0
-            ? data.applied_product_ids[0]
-            : '/collection';
+        const rows = adsRes.data || [];
 
-          let resolvedImageUrl = data.badge_label;
-          if (!resolvedImageUrl || resolvedImageUrl.startsWith('/images/')) {
-            resolvedImageUrl = DEFAULT_POPUP_AD.imageUrl;
-          }
+        const showOncePerSession = settingsRes.data?.show_once_per_session ?? true;
+        const popups = rows.map(popupFromRow);
+        const activeId = rows.find((r) => r.is_active)?.id ?? null;
 
-          const dbSettings = {
-            enabled: data.is_active !== false,
-            imageUrl: resolvedImageUrl,
-            targetUrl: targetUrl || '/collection',
-            altText: data.title || 'ELVANY Seasonal Advertisement',
-            showOncePerSession: true,
-            updatedAt: data.created_at || new Date().toISOString()
-          };
-
-          // Cache locally
-          writeLocalPopupAd(dbSettings);
-          return res.status(200).json({ success: true, data: dbSettings });
-        }
+        const result = buildResponse(popups, activeId, showOncePerSession);
+        return res.status(200).json({ success: true, data: result });
       } catch (sbErr) {
-        console.log('Supabase popup ad query note:', sbErr?.message || sbErr);
+        console.log('Supabase popup ad query note (run create_popup_ads.sql if the table is missing):', sbErr?.message || sbErr);
+        // Never serve a stale file when the database is configured: that could bring back deleted popups
+        return res.status(503).json({ success: false, message: 'Popup advertisements are temporarily unavailable.' });
       }
     }
 
-    // 2. Fallback to local persisted file
-    const localAd = readLocalPopupAd();
-    return res.status(200).json({ success: true, data: localAd });
+    // No database configured (local development): use the local file
+    return res.status(200).json({ success: true, data: readLocalPopupAd() });
   } catch (err) {
     next(err);
   }
@@ -97,72 +176,47 @@ export async function getPopupAd(req, res, next) {
 
 /**
  * PUT /api/popup-ad or POST /api/popup-ad
+ * Body: { popups: [...], activePopupId, showOncePerSession }
  */
 export async function updatePopupAd(req, res, next) {
   try {
-    const { enabled, imageUrl, targetUrl, altText, showOncePerSession } = req.body;
+    const { popups, activePopupId, showOncePerSession } = req.body;
 
-    const updatedData = {
-      enabled: enabled !== false,
-      imageUrl: (imageUrl && !imageUrl.startsWith('/images/')) ? imageUrl : DEFAULT_POPUP_AD.imageUrl,
-      targetUrl: targetUrl || '/collection',
-      altText: altText || 'ELVANY Seasonal Advertisement',
-      showOncePerSession: showOncePerSession !== false,
-      updatedAt: new Date().toISOString()
-    };
+    const library = sanitizePopups(popups);
+    if (!library) {
+      return res.status(400).json({
+        success: false,
+        message: 'A popups array is required. Reload the admin page to get the latest version.'
+      });
+    }
 
-    // 1. Save locally to file
-    writeLocalPopupAd(updatedData);
+    const activeId = library.some((p) => p.id === activePopupId) ? activePopupId : null;
+    const showOnce = showOncePerSession !== false;
+    const result = buildResponse(library, activeId, showOnce);
 
-    // 2. Save to Supabase promotions table
-    if (isSupabaseReady && supabase) {
+    const warnings = [];
+    if (!isSupabaseReady || !supabase) {
+      // No database configured (local development): keep the popup in a local file instead
+      writeLocalPopupAd(result);
+    } else {
       try {
-        // Check if existing record exists
-        const { data: existing } = await supabase
-          .from('promotions')
-          .select('id')
-          .eq('code', 'POPUP_AD_CAMPAIGN')
-          .maybeSingle();
-
-        if (existing?.id) {
-          await supabase
-            .from('promotions')
-            .update({
-              title: updatedData.altText,
-              badge_label: updatedData.imageUrl,
-              discount_type: 'popup_ad',
-              applied_product_ids: [updatedData.targetUrl || '/collection'],
-              is_active: updatedData.enabled,
-              created_at: new Date().toISOString()
-            })
-            .eq('id', existing.id);
-        } else {
-          await supabase
-            .from('promotions')
-            .insert({
-              code: 'POPUP_AD_CAMPAIGN',
-              title: updatedData.altText,
-              badge_label: updatedData.imageUrl,
-              discount_type: 'popup_ad',
-              discount_value: 0,
-              min_order_amount_lkr: 0,
-              applied_product_ids: [updatedData.targetUrl || '/collection'],
-              is_active: updatedData.enabled,
-              starts_at: new Date().toISOString()
-            });
-        }
+        await syncLibrary(library, activeId);
+        await saveShowOncePerSession(showOnce);
       } catch (sbErr) {
-        console.log('Supabase popup ad upsert note:', sbErr?.message || sbErr);
+        console.log('Supabase popup ad save note (run create_popup_ads.sql if the table is missing):', sbErr?.message || sbErr);
+        warnings.push(sbErr?.message || String(sbErr));
       }
     }
 
-    return res.status(200).json({
-      success: true,
-      message: 'Popup advertisement successfully updated.',
-      data: updatedData
+    return res.status(warnings.length ? 500 : 200).json({
+      success: warnings.length === 0,
+      message: warnings.length
+        ? 'Popup saved on the server only; the database update failed.'
+        : 'Popup advertisement successfully updated.',
+      warnings,
+      data: result
     });
   } catch (err) {
     next(err);
   }
 }
-

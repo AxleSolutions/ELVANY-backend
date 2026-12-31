@@ -21,6 +21,7 @@ import uploadsRoutes from './src/routes/uploadsRoutes.js';
 import newsletterRoutes from './src/routes/newsletterRoutes.js';
 import cartRoutes from './src/routes/cartRoutes.js';
 import popupAdRoutes from './src/routes/popupAdRoutes.js';
+import settingsRoutes from './src/routes/settingsRoutes.js';
 import restockRoutes from './src/routes/restockRoutes.js';
 import bespokeRoutes from './src/routes/bespokeRoutes.js';
 import paymentRoutes from './src/routes/paymentRoutes.js';
@@ -109,6 +110,9 @@ app.use('/auth', authRoutes);
 
 app.use('/api/popup-ad', popupAdRoutes);
 app.use('/popup-ad', popupAdRoutes);
+
+app.use('/api/settings', settingsRoutes);
+app.use('/settings', settingsRoutes);
 
 app.use('/api/restock-requests', restockRoutes);
 app.use('/restock-requests', restockRoutes);

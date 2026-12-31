@@ -1,4 +1,5 @@
 import { supabase, isSupabaseReady } from '../config/supabase.js';
+import { priceOrder, OrderPricingError } from '../services/orderPricing.js';
 
 /**
  * Place a new order with optional bank payment slip
@@ -14,7 +15,7 @@ export async function createOrder(req, res, next) {
       customerLocation,
       deliveryAddress,
       paymentMethod,
-      items,
+      items: rawItems,
       subtotalLKR,
       deliveryFeeLKR,
       shippingFeeLKR,
@@ -29,7 +30,8 @@ export async function createOrder(req, res, next) {
       deliveryNotes
     } = req.body;
 
-    if (!orderId || !customerName || !customerEmail || !items || items.length === 0) {
+    let items = rawItems;
+    if (!orderId || !customerName || !customerEmail || !Array.isArray(items) || items.length === 0) {
       return res.status(400).json({
         success: false,
         message: 'Incomplete order payload. Garment items, client name and email required.'
@@ -51,9 +53,34 @@ export async function createOrder(req, res, next) {
       ? 'Pending Slip Verification'
       : 'Payment Verified — Processing Dispatch';
 
-    const deliveryFee = Number(deliveryFeeLKR ?? shippingFeeLKR ?? 0);
-    const subtotal = Number(subtotalLKR || totalLKR || 0);
-    const grandTotal = Number(grandTotalLKR || totalLKR || (subtotal + deliveryFee));
+    let deliveryFee = Number(deliveryFeeLKR ?? shippingFeeLKR ?? 0);
+    let subtotal = Number(subtotalLKR || totalLKR || 0);
+    let grandTotal = Number(grandTotalLKR || totalLKR || (subtotal + deliveryFee));
+    let savings = Number(savingsLKR || 0);
+    let voucherDiscount = parseFloat(req.body.voucherDiscountLKR || 0);
+    let voucherCodeFinal = req.body.voucherCode || req.body.appliedVoucher?.code || null;
+
+    // SECURITY: never trust prices/totals sent by the browser (cart lives in localStorage).
+    // Recompute everything from the database and overwrite the client's numbers.
+    if (isSupabaseReady) {
+      const priced = await priceOrder({
+        items,
+        voucherCode: voucherCodeFinal,
+        customerEmail,
+        isKoko,
+        clientKokoSurcharge: req.body.surchargeLKR
+      });
+      items = priced.items;
+      subtotal = priced.subtotal;
+      deliveryFee = priced.deliveryFee;
+      grandTotal = priced.grandTotal;
+      savings = priced.savings;
+      voucherDiscount = priced.voucherDiscount;
+      voucherCodeFinal = priced.voucher ? priced.voucher.code : null;
+      if (Math.round(Number(totalLKR ?? grandTotalLKR)) !== grandTotal) {
+        console.warn(`[Order #${orderId}] Client total ${totalLKR ?? grandTotalLKR} differs from server total ${grandTotal}; using server total.`);
+      }
+    }
 
     const userId = req.user?.id || null;
 
@@ -88,9 +115,9 @@ export async function createOrder(req, res, next) {
       deliveryFeeLKR: deliveryFee,
       paymentType: detectedPaymentType,
       specificPaymentMethod: detectedSpecificMethod,
-      voucherCode: req.body.voucherCode || req.body.appliedVoucher?.code || null,
-      voucherDiscountLKR: parseFloat(req.body.voucherDiscountLKR || 0),
-      appliedVoucher: req.body.appliedVoucher || null,
+      voucherCode: voucherCodeFinal,
+      voucherDiscountLKR: voucherDiscount,
+      appliedVoucher: voucherCodeFinal ? { code: voucherCodeFinal, discountLKR: voucherDiscount } : null,
       isGift: Boolean(isGift),
       giftMessage: giftMessage || '',
       orderedItems: items || []
@@ -109,7 +136,7 @@ export async function createOrder(req, res, next) {
           status: initialStatus,
 
           subtotal_lkr: subtotal,
-          discount_lkr: savingsLKR || 0,
+          discount_lkr: savings,
           grand_total_lkr: grandTotal,
           has_slip_attached: Boolean(paymentSlipUrl),
           payment_slip_url: paymentSlipUrl || null,
@@ -157,11 +184,11 @@ export async function createOrder(req, res, next) {
         let matchedProdId = item.productId || item.id;
         if (!matchedProdId || matchedProdId.length !== 36 || !matchedProdId.includes('-')) {
           const found = dbProducts?.find(p => p.title?.toLowerCase().trim() === (item.title || item.name || '').toLowerCase().trim());
-          matchedProdId = found?.id || dbProducts?.[0]?.id || null;
+          matchedProdId = found?.id || (item.isBespokeCustom ? dbProducts?.[0]?.id : null) || null;
         }
 
-        const unitPrice = parseFloat(item.priceLKR || item.price || 18500);
-        const origPrice = parseFloat(item.originalPriceLKR || item.priceLKR || item.price || 18500);
+        const unitPrice = item.priceLKR; // already set by priceOrder()
+        const origPrice = item.originalPriceLKR;
 
         return {
           order_id: order.id,
@@ -194,7 +221,7 @@ export async function createOrder(req, res, next) {
           // Find matching product
           let matchedProduct = dbProducts?.find(p => p.id === (item.productId || item.id));
           if (!matchedProduct && itemTitle) {
-            matchedProduct = dbProducts?.find(p => p.title?.toLowerCase().trim() === itemTitle) || dbProducts?.[0];
+            matchedProduct = item.isBespokeCustom ? null : dbProducts?.find(p => p.title?.toLowerCase().trim() === itemTitle);
           }
 
           if (matchedProduct) {
@@ -255,6 +282,9 @@ export async function createOrder(req, res, next) {
       data: req.body
     });
   } catch (err) {
+    if (err instanceof OrderPricingError) {
+      return res.status(err.status).json({ success: false, message: err.message });
+    }
     next(err);
   }
 }
