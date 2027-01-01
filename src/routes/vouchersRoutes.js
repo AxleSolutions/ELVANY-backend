@@ -1,73 +1,83 @@
 import express from 'express';
 import { supabase, isSupabaseReady } from '../config/supabase.js';
+import { requireAdmin } from '../middlewares/authMiddleware.js';
+import {
+  voucherFromPromo,
+  loadAllVoucherPromos,
+  validateVoucherRequest,
+  redeemVoucherRequest
+} from '../services/voucherService.js';
 
 const router = express.Router();
 
+const clientIp = (req) => req.ip || req.socket?.remoteAddress || 'unknown';
+
 /**
- * GET /api/vouchers
- * Fetch all registered atelier vouchers from Supabase
+ * POST /api/vouchers/validate   (public, rate limited per IP)
+ * Body: { code, subtotal, email, items: [{ unitPrice, originalPrice, qty }] }
+ * Answers valid / not valid. Never returns the voucher list or other customers' data.
  */
-router.get('/', async (req, res) => {
+router.post('/validate', async (req, res) => {
+  try {
+    if (!isSupabaseReady || !supabase) {
+      return res.status(503).json({ valid: false, error: 'Voucher service is unavailable right now.' });
+    }
+    const { code, subtotal, email, items } = req.body || {};
+    const result = await validateVoucherRequest(
+      { code, subtotal, email, items: Array.isArray(items) ? items.slice(0, 100) : [] },
+      clientIp(req)
+    );
+    return res.status(200).json(result);
+  } catch (err) {
+    console.error('Vouchers validate error:', err);
+    return res.status(500).json({ valid: false, error: 'Unable to validate voucher. Please try again.' });
+  }
+});
+
+/**
+ * POST /api/vouchers/redeem   (public)
+ * Body: { code, orderId, email }
+ * Records the voucher as used, but only for an existing order that actually used it.
+ */
+router.post('/redeem', async (req, res) => {
+  try {
+    if (!isSupabaseReady || !supabase) {
+      return res.status(503).json({ success: false, message: 'Voucher service is unavailable right now.' });
+    }
+    const { code, orderId, email } = req.body || {};
+    const result = await redeemVoucherRequest({ code, orderId, email });
+    if (!result.ok) {
+      return res.status(result.status).json({ success: false, message: result.message });
+    }
+    return res.status(200).json({ success: true, alreadyRecorded: Boolean(result.alreadyRecorded) });
+  } catch (err) {
+    console.error('Vouchers redeem error:', err);
+    return res.status(500).json({ success: false, message: 'Could not record the redemption.' });
+  }
+});
+
+/**
+ * GET /api/vouchers   (admin only)
+ * The full voucher list, including recipients and usage history.
+ */
+router.get('/', requireAdmin, async (req, res) => {
   try {
     if (!isSupabaseReady || !supabase) {
       return res.status(200).json({ success: true, data: [] });
     }
-
-    const { data: promoVouchers, error } = await supabase
-      .from('promotions')
-      .select('*')
-      .or('title.ilike.%[ATELIER_VOUCHER]%,badge_label.ilike.VOUCH:%')
-      .order('created_at', { ascending: false });
-
-    if (error) {
-      console.warn('Backend GET vouchers error:', error);
-      return res.status(200).json({ success: true, data: [] });
-    }
-
-    const vouchers = (promoVouchers || []).map(p => {
-      let extra = {};
-      try {
-        const rawBadge = p.badge_label || '';
-        const jsonStr = rawBadge.startsWith('VOUCH:') ? rawBadge.slice(6) : (rawBadge.startsWith('{') ? rawBadge : '{}');
-        extra = JSON.parse(jsonStr);
-      } catch {}
-
-      const isPercentage = extra.discountType === 'percentage' || p.discount_type === 'percentage';
-      const isUsed = Boolean(extra.isUsed || (extra.usedCount >= (extra.maxUses || 1)));
-
-      return {
-        id: p.id,
-        code: String(p.code || '').toUpperCase().trim(),
-        discountType: isPercentage ? 'percentage' : 'fixed',
-        discountValue: parseFloat(p.discount_value || 0),
-        minOrderAmount: parseFloat(p.min_order_amount_lkr || 0),
-        maxUses: parseInt(extra.maxUses || 1, 10),
-        usedCount: parseInt(extra.usedCount || (isUsed ? 1 : 0), 10),
-        isUsed,
-        isActive: p.is_active !== false,
-        expiresAt: p.expires_at || null,
-        recipientName: extra.recipientName || '',
-        recipientEmail: extra.recipientEmail || '',
-        notes: extra.notes || p.title?.replace('[ATELIER_VOUCHER]', '').trim() || '',
-        usedByOrderId: extra.usedByOrderId || null,
-        usedByEmail: extra.usedByEmail || null,
-        usedAt: extra.usedAt || null,
-        createdAt: p.created_at
-      };
-    });
-
-    return res.status(200).json({ success: true, data: vouchers });
+    const promos = await loadAllVoucherPromos();
+    return res.status(200).json({ success: true, data: promos.map(voucherFromPromo) });
   } catch (err) {
-    console.error('Vouchers GET fatal error:', err);
+    console.error('Vouchers GET error:', err);
     return res.status(500).json({ success: false, message: err.message });
   }
 });
 
 /**
- * POST /api/vouchers
- * Upsert an atelier voucher into Supabase using service key
+ * POST /api/vouchers   (admin only)
+ * Create or update a voucher.
  */
-router.post('/', async (req, res) => {
+router.post('/', requireAdmin, async (req, res) => {
   try {
     const v = req.body || {};
     const code = String(v.code || '').toUpperCase().trim();
@@ -78,41 +88,37 @@ router.post('/', async (req, res) => {
     const discountType = v.discountType === 'percentage' ? 'percentage' : 'fixed';
     const discountValue = Math.max(0, parseFloat(v.discountValue || 0));
     const minOrderAmount = Math.max(0, parseFloat(v.minOrderAmount || 0));
+    const voucherType = v.voucherType === 'reusable' ? 'reusable' : 'single';
     const maxUses = Math.max(1, parseInt(v.maxUses || 1, 10));
-    const isUsed = Boolean(v.isUsed);
+    const isUsed = voucherType === 'reusable' ? false : Boolean(v.isUsed);
     const usedCount = parseInt(v.usedCount || (isUsed ? 1 : 0), 10);
-    const isActive = v.isActive !== false;
-    const expiresAt = v.expiresAt || null;
-    const recipientName = v.recipientName || '';
-    const recipientEmail = v.recipientEmail || '';
-    const notes = v.notes || '';
-    const usedByOrderId = v.usedByOrderId || null;
-    const usedByEmail = v.usedByEmail || null;
-    const usedAt = v.usedAt || null;
 
     const extraPayload = {
       discountType,
+      voucherType,
+      excludeDiscountedItems: Boolean(v.excludeDiscountedItems),
       maxUses,
       usedCount,
       isUsed,
-      recipientName,
-      recipientEmail,
-      notes,
-      usedByOrderId,
-      usedByEmail,
-      usedAt
+      recipientName: v.recipientName || '',
+      recipientEmail: v.recipientEmail || '',
+      notes: v.notes || '',
+      usedByOrderId: v.usedByOrderId || null,
+      usedByEmail: v.usedByEmail || null,
+      usedAt: v.usedAt || null,
+      usageLog: Array.isArray(v.usageLog) ? v.usageLog : []
     };
 
     const promoPayload = {
       code,
-      title: `[ATELIER_VOUCHER] ${notes || 'Private Credit'}`,
+      title: `[ATELIER_VOUCHER] ${extraPayload.notes || 'Private Credit'}`,
       badge_label: `VOUCH:${JSON.stringify(extraPayload)}`,
       discount_type: discountType === 'percentage' ? 'percentage' : 'fixed_amount',
       discount_value: discountValue,
       min_order_amount_lkr: minOrderAmount,
       applied_product_ids: [],
-      is_active: isActive,
-      expires_at: expiresAt
+      is_active: v.isActive !== false,
+      expires_at: v.expiresAt || null
     };
 
     if (isSupabaseReady && supabase) {
@@ -123,14 +129,9 @@ router.post('/', async (req, res) => {
         .maybeSingle();
 
       if (existing?.id) {
-        await supabase
-          .from('promotions')
-          .update(promoPayload)
-          .eq('id', existing.id);
+        await supabase.from('promotions').update(promoPayload).eq('id', existing.id);
       } else {
-        await supabase
-          .from('promotions')
-          .insert(promoPayload);
+        await supabase.from('promotions').insert(promoPayload);
       }
     }
 
@@ -142,10 +143,9 @@ router.post('/', async (req, res) => {
 });
 
 /**
- * DELETE /api/vouchers/:code
- * Delete an atelier voucher from Supabase
+ * DELETE /api/vouchers/:code   (admin only)
  */
-router.delete('/:code', async (req, res) => {
+router.delete('/:code', requireAdmin, async (req, res) => {
   try {
     const code = String(req.params.code || '').toUpperCase().trim();
     if (!code) {

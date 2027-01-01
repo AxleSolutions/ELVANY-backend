@@ -1,6 +1,8 @@
 import express from 'express';
 import { getStoreConfig, updateStoreConfig, SettingsValidationError } from '../services/settingsService.js';
 
+import { requireAdmin } from '../middlewares/authMiddleware.js';
+
 const router = express.Router();
 
 // Public: the storefront needs the delivery fee and free-delivery threshold.
@@ -20,7 +22,7 @@ const save = async (req, res) => {
     res.status(status).json({ success: false, message: err.message });
   }
 };
-router.put('/', save);
-router.post('/', save);
+router.put('/', requireAdmin, save);
+router.post('/', requireAdmin, save);
 
 export default router;

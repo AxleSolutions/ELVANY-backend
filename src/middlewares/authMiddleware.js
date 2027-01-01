@@ -1,60 +1,100 @@
 import { supabase, isSupabaseReady } from '../config/supabase.js';
 
-/**
- * Verify JWT authorization token from Supabase Auth
- */
-export async function requireAuth(req, res, next) {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return res.status(401).json({
-      success: false,
-      message: 'Authentication token required.'
-    });
+// Admin access is decided by the database table public.admin_users (see the frontend
+// migration supabase/migrations/20270102_admin_security.sql). It is looked up with the
+// server's service key, so it cannot be spoofed from a browser. user_metadata is NEVER
+// trusted for roles: any signed-in user can edit their own user_metadata.
+
+const ADMIN_CACHE_TTL_MS = 30 * 1000;
+const adminCache = new Map(); // userId -> { isAdmin, expires }
+
+async function lookupIsAdmin(userId) {
+  const cached = adminCache.get(userId);
+  if (cached && cached.expires > Date.now()) return cached.isAdmin;
+
+  // Fail closed: any error means "not an admin".
+  let isAdmin = false;
+  try {
+    const { data, error } = await supabase
+      .from('admin_users')
+      .select('user_id')
+      .eq('user_id', userId)
+      .maybeSingle();
+    isAdmin = !error && Boolean(data?.user_id);
+  } catch {
+    isAdmin = false;
   }
 
-  const token = authHeader.split(' ')[1];
+  adminCache.set(userId, { isAdmin, expires: Date.now() + ADMIN_CACHE_TTL_MS });
+  return isAdmin;
+}
 
-  if (!isSupabaseReady) {
-    // Development fallback mock user
-    req.user = { id: 'mock-user-id', email: 'julian.sterling@clientele.elvany.com', role: 'client' };
-    return next();
-  }
+async function resolveUser(req) {
+  const header = req.headers.authorization || '';
+  if (!header.startsWith('Bearer ')) return null;
+  const token = header.slice(7).trim();
+  if (!token || !isSupabaseReady || !supabase) return null;
 
   try {
     const { data: { user }, error } = await supabase.auth.getUser(token);
-    if (error || !user) {
-      return res.status(401).json({
-        success: false,
-        message: 'Invalid or expired session. Please log in again.'
-      });
-    }
-
-    req.user = user;
-    next();
-  } catch (err) {
-    return res.status(401).json({
-      success: false,
-      message: 'Authentication failed.',
-      error: err.message
-    });
+    if (error || !user) return null;
+    return user;
+  } catch {
+    return null;
   }
 }
 
 /**
- * Require Administrator or Concierge privilege
+ * Optional auth: never rejects. Sets req.user (or null) and req.isAdmin (boolean).
+ * Use on public routes that behave differently for admins.
+ */
+export async function attachUser(req, res, next) {
+  req.user = null;
+  req.isAdmin = false;
+  const user = await resolveUser(req);
+  if (user) {
+    req.user = user;
+    req.isAdmin = await lookupIsAdmin(user.id);
+  }
+  next();
+}
+
+/**
+ * Require a valid Supabase session.
+ */
+export async function requireAuth(req, res, next) {
+  const user = await resolveUser(req);
+  if (!user) {
+    return res.status(401).json({
+      success: false,
+      message: 'Authentication required. Please sign in again.'
+    });
+  }
+  req.user = user;
+  next();
+}
+
+/**
+ * Require an administrator listed in public.admin_users.
  */
 export async function requireAdmin(req, res, next) {
-  if (!req.user) {
-    return res.status(401).json({ success: false, message: 'Authentication required.' });
+  const user = req.user || await resolveUser(req);
+  if (!user) {
+    return res.status(401).json({
+      success: false,
+      message: 'Authentication required. Please sign in again.'
+    });
   }
 
-  const role = req.user.user_metadata?.role || req.user.role || 'client';
-  if (role !== 'admin' && role !== 'concierge') {
+  const isAdmin = await lookupIsAdmin(user.id);
+  if (!isAdmin) {
     return res.status(403).json({
       success: false,
       message: 'Access denied: Atelier administrator authorization required.'
     });
   }
 
+  req.user = user;
+  req.isAdmin = true;
   next();
 }

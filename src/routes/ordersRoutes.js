@@ -8,6 +8,8 @@ import {
   updateOrderStatus
 } from '../controllers/ordersController.js';
 
+import { attachUser, requireAdmin } from '../middlewares/authMiddleware.js';
+
 const router = express.Router();
 
 // Simple in-memory limit for public order lookups (order IDs are short, so block bulk guessing)
@@ -39,14 +41,14 @@ function limitTrackLookups(req, res, next) {
 
 // Client Endpoints
 router.post('/', createOrder);
-router.get('/', getOrders);
+router.get('/', attachUser, getOrders);
 
 // Public order status lookup by order ID (masked details)
 router.get('/track/:orderCode', limitTrackLookups, trackOrder);
 
 // Admin & Concierge Slip Management Endpoints
-router.patch('/:orderCode/approve-slip', approvePaymentSlip);
-router.patch('/:orderCode/reject-slip', rejectPaymentSlip);
-router.patch('/:orderCode/status', updateOrderStatus);
+router.patch('/:orderCode/approve-slip', requireAdmin, approvePaymentSlip);
+router.patch('/:orderCode/reject-slip', requireAdmin, rejectPaymentSlip);
+router.patch('/:orderCode/status', requireAdmin, updateOrderStatus);
 
 export default router;

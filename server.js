@@ -33,6 +33,10 @@ import { isSupabaseReady } from './src/config/supabase.js';
 import { isCloudinaryReady } from './src/config/cloudinary.js';
 
 const app = express();
+
+// Behind a hosting proxy req.ip would be the proxy for everyone, so one customer's failed
+// voucher attempts could lock out all customers. Trust the first proxy hop for the real IP.
+app.set('trust proxy', 1);
 const PORT = process.env.PORT || 5000;
 
 // CORS configuration (robust handling of trailing slashes & vercel domains)
