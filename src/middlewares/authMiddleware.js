@@ -8,6 +8,12 @@ import { supabase, isSupabaseReady } from '../config/supabase.js';
 const ADMIN_CACHE_TTL_MS = 30 * 1000;
 const adminCache = new Map(); // userId -> { isAdmin, expires }
 
+/** Forget cached admin status so an add/remove takes effect immediately. */
+export function clearAdminCache(userId) {
+  if (userId) adminCache.delete(userId);
+  else adminCache.clear();
+}
+
 async function lookupIsAdmin(userId) {
   const cached = adminCache.get(userId);
   if (cached && cached.expires > Date.now()) return cached.isAdmin;
