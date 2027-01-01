@@ -9,6 +9,8 @@ const __dirname = path.dirname(__filename);
 const DATA_DIR = path.join(__dirname, '../../data');
 const SUBSCRIBERS_FILE = path.join(DATA_DIR, 'subscribers.json');
 
+import { requireAdmin } from '../middlewares/authMiddleware.js';
+
 const router = express.Router();
 
 // Ensure data directory exists
@@ -96,7 +98,7 @@ router.post('/subscribe', async (req, res) => {
 });
 
 // GET /api/newsletter/subscribers
-router.get('/subscribers', async (req, res) => {
+router.get('/subscribers', requireAdmin, async (req, res) => {
   if (isSupabaseReady && supabase) {
     try {
       const { data: dbSubscribers, error } = await supabase
@@ -129,7 +131,7 @@ router.get('/subscribers', async (req, res) => {
 });
 
 // GET /api/newsletter/export - Download CSV/Excel Spreadsheet
-router.get('/export', async (req, res) => {
+router.get('/export', requireAdmin, async (req, res) => {
   try {
     let subscribers = [];
 

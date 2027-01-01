@@ -360,7 +360,16 @@ export async function getBespokeDesignById(req, res, next) {
 export async function updateBespokeDesign(req, res, next) {
   try {
     const { id } = req.params;
-    const updates = req.body;
+    const updates = { ...(req.body || {}) };
+
+    // Customers' checkout only attaches their order to the design and marks it ordered.
+    // Every other status change (production, shipped, cancelled...) is admin-only.
+    if (!req.isAdmin) {
+      if (updates.status && updates.status !== 'Ordered / In Production') {
+        return res.status(403).json({ success: false, message: 'Administrator authorization required.' });
+      }
+      delete updates.notes;
+    }
 
     // 1. Supabase update
     if (isSupabaseReady && supabase) {

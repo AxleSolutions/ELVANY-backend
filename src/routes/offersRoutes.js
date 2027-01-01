@@ -8,14 +8,16 @@ import {
   deleteOffer
 } from '../controllers/offersController.js';
 
+import { requireAdmin } from '../middlewares/authMiddleware.js';
+
 const router = express.Router();
 
 router.get('/', getOffers);
-router.post('/', createOffer);
-router.put('/:id', updateOffer);
-router.patch('/:id/toggle', toggleOfferStatus);
-router.patch('/:id/promotions-section', togglePromotionsSection);
-router.delete('/:id', deleteOffer);
+router.post('/', requireAdmin, createOffer);
+router.put('/:id', requireAdmin, updateOffer);
+router.patch('/:id/toggle', requireAdmin, toggleOfferStatus);
+router.patch('/:id/promotions-section', requireAdmin, togglePromotionsSection);
+router.delete('/:id', requireAdmin, deleteOffer);
 
 export default router;
 

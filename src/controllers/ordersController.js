@@ -360,15 +360,20 @@ export async function getOrders(req, res, next) {
       });
     }
 
+    // Only administrators (public.admin_users, set by attachUser) may list every order.
+    // A signed-in customer sees only their own orders; visitors see none.
+    const customerEmail = (req.user?.email || '').toLowerCase().trim();
+    if (!req.isAdmin && !customerEmail) {
+      return res.status(200).json({ success: true, data: [] });
+    }
+
     let query = supabase
       .from('orders')
       .select('*, order_items(*)')
       .order('created_at', { ascending: false });
 
-    // If client (non-admin), restrict to their own user_id
-    const userRole = req.user?.user_metadata?.role || req.user?.role;
-    if (userRole !== 'admin' && userRole !== 'concierge' && req.user?.id) {
-      query = query.eq('user_id', req.user.id);
+    if (!req.isAdmin) {
+      query = query.ilike('customer_email', customerEmail);
     }
 
     const { data: orders, error } = await query;
